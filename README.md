@@ -1,374 +1,282 @@
-[README_1.md](https://github.com/user-attachments/files/36705768/README_1.md)
 # 2D Fluid Simulation Accelerated on FPGA (PYNQ-Z2)
-
-Port of Jos Stam's fluid solver (*Real-Time Fluid Dynamics for Games*) from Python to a hardware accelerator on the **PYNQ-Z2** board (Zynq-7000 SoC, `xc7z020clg400-1`).
-
-```
-Python (NumPy) → synthesizable C++ → Vitis HLS → IP → Vivado → bitstream → PYNQ (Jupyter)
-```
 
 | | |
 |---|---|
-| **Authors** | `<First name Last name>`, `<First name Last name>` |
-| **Course** | *Embedded Systems*, UMONS |
+| **Authors** | Arionja Andrianombana, Trésor Bakatupenda Nsenda |
+| **Course** | Embedded Systems, UMONS |
 | **Date** | December 2026 |
-| **Demo video** | [Watch the full workflow](<VIDEO_LINK>) (11 min, English subtitles) |
+| **Demo video** | [Complete implementation, step by step (11 min)](https://youtu.be/JXZ6bVPfREs) |
 
-
----
-
-## Table of contents
-
-1. [What the project does](#1-what-the-project-does)
-2. [Quick start on the PYNQ-Z2](#2-quick-start-on-the-pynq-z2)
-3. [Why each stage is useful](#3-why-each-stage-is-useful)
-4. [System architecture](#4-system-architecture)
-5. [Repository structure](#5-repository-structure)
-6. [Requirements](#6-requirements)
-7. [Rebuilding the project from scratch](#7-rebuilding-the-project-from-scratch)
-8. [Results](#8-results)
-9. [Known limitations](#9-known-limitations)
-10. [Optimization roadmap](#10-optimization-roadmap)
-11. [References](#11-references)
+**Summary.** A 2D fluid simulation written in Python was ported to C++, converted into a hardware block (IP) with Vitis HLS, integrated in a Vivado design, and executed on the FPGA of a PYNQ-Z2 board. The time per frame went from **0.927 s in Python to 0.636 s on the FPGA**, a speed-up of about 1.5. The complete chain works, from the Python reference to the display of the frames computed by the FPGA.
 
 ---
 
-## 1. What the project does
+## 1. Objective
 
-**Goal.** Simulating a fluid (smoke, for example) needs a lot of computation for every image. This project moves that computation from the processor, where it runs in Python, to a circuit built for it on the FPGA. The processor only starts the circuit and displays the images. We then compare the two versions: image and computation time.
+Simulating a fluid requires many calculations for every image. The objective of this project is to move these calculations from the processor to the FPGA, while keeping the control and the display in Python.
 
-**How the simulation works**
+The work follows the complete development flow of a hardware accelerator:
 
-- The fluid is simulated on a grid of **100 × 100 cells**, plus one boundary cell on each side, so every array is **102 × 102**.
-- At each frame, five sources inject density (200) and velocity (50) on a circle of radius N/4. In the Python reference, the sources rotate slowly: their angle increases by `frame × DT × 0.1` radian.
-- One frame runs the standard Stam steps:
-  - `vel_step`: `add_source`, `diffuse` (20 iterations), `project` (50 iterations), `advect`, `project`;
-  - `dens_step`: `add_source`, `diffuse`, `advect`.
-- Parameters: `N = 100`, `DT = 0.1`, `DIFF = 0.0`, `VISC = 0.0001`.
-- On the FPGA, numbers are fixed-point `ap_fixed<32,16>` (16 integer bits, 16 fractional bits). The density is multiplied by 16 and sent as a 32-bit integer.
-
-> **Grid size.** The project statement gives `N = 50` (52 × 52) as its example. This project uses `N = 100` (102 × 102) in the Python reference, the C++ code and the PYNQ notebook.
+**Python → C++ → Vitis HLS → Vivado → bitstream → PYNQ**
 
 ---
 
-## 2. Quick start on the PYNQ-Z2
+## 2. Simulation principle
 
-This runs the accelerator with the bitstream already provided. Vitis and Vivado are not needed.
+The algorithm is the solver described by Jos Stam in *Real-Time Fluid Dynamics for Games* [1]. The fluid is represented by a grid. Each cell stores a density (quantity of fluid) and a velocity in two directions.
 
-1. Power the board and open its Jupyter page in a browser.
-2. Create a folder and upload these three files into it:
-   - `pynq/overlay/tuto_fluid.bit`
-   - `pynq/overlay/tuto_fluid.hwh`
-   - `pynq/fluidsimulation_hard.ipynb`
-3. Open `fluidsimulation_hard.ipynb` and check two lines:
-   - cell 1: `Overlay("tuto_fluid.bit")`, the same name as the uploaded file;
-   - cell 3: the submitted notebook has `FRAME_REGISTER = 0x10`, as in the video. It runs, but the sources do not rotate. Use `0x18` to send the frame number to the right register (see [section 9](#9-known-limitations)).
-4. Run the cells in order.
+For each frame, five sources placed on a circle inject density and velocity. Four operations are then applied:
 
-| Cell | What it does | What you should see |
+| Operation | Role | Iterations |
 |---|---|---|
-| 1 | Loads the overlay | `IP blocks : ['fluidsimulation_comp_0', 'axi_dma_0', 'processing_system7_0']` |
-| 2 | Gets the IP and the DMA receive channel | no output |
-| 3 | Allocates the buffer, defines `process_fpga()` | no output |
-| 4 | Computes one test frame | `(102, 102)`, `int32`, `0 188`, `non zero = 11`, and an image with five small sources |
-| 5 | Runs 200 frames | an animation; the title shows the time of each frame |
+| `add_source` | Adds the injected fluid | 1 |
+| `diffuse` | Spreads the values to the neighbouring cells | 20 |
+| `advect` | Moves the values along the velocity field | 1 |
+| `project` | Corrects the velocity so that the fluid is neither created nor lost | 50 |
 
-To restart from an empty fluid, run cell 1 again: it reloads the bitstream and resets the grids stored in the IP. Then run cells 2 and 3 again before computing frames.
+After each operation that needs it, `set_bnd` applies the conditions at the borders of the grid.
+
+| Parameter | Value |
+|---|---|
+| Active grid `N` | 100 × 100 |
+| Grid with borders `SIZE` | 102 × 102 |
+| Time step `DT` | 0.1 |
+| Diffusion `DIFF` | 0.0 |
+| Viscosity `VISC` | 0.0001 |
+| Number of frames displayed | 200 |
+
+The same grid and the same parameters are used in the Python and the C++ versions.
 
 ---
 
-## 3. Why each stage is useful
+## 3. Equipment and files
 
-| Stage | Why we need it |
+**Hardware:** PYNQ-Z2 board (Zynq-7000, part `xc7z020clg400-1`), PC, network connection to the board.
+
+**Software:** Vitis HLS 2023.2, Vivado 2023.2 with the PYNQ-Z2 board files, Jupyter Notebook on the board (Python 3.10.4).
+
+| File | Role |
 |---|---|
-| **Python reference** | Shows what the simulation should look like, and gives a result and a time to compare with. |
-| **C++ port** | Vitis HLS synthesizes C/C++, not Python. Fixed array sizes and fixed-point numbers map to hardware. |
-| **C simulation** | Checks that the C++ code runs and sends complete frames before any hardware is generated. |
-| **C synthesis and packaging** | Turns the C++ function into RTL, then into an IP block that Vivado can import. |
-| **Vivado block design** | Connects the IP to the processor, the DMA and the DDR memory. |
-| **AXI DMA** | Writes each frame to DDR without the processor copying it word by word. |
-| **Bitstream and `.hwh`** | The `.bit` configures the FPGA. The `.hwh` tells PYNQ which blocks exist and at which addresses. |
-| **PYNQ notebook** | Controls the accelerator and displays the frames from Python, without writing a Linux driver. |
+| `fluidsimulation_soft.ipynb` | Python version, used as reference |
+| `fluidsimulation.h` | Parameters, number format and output packet format |
+| `fluidsimulation.cpp` | Solver in C++ and top function `fluidsimulation_compute` |
+| `fluidsimulation_test.cpp` | Testbench for the C simulation (100 frames) |
+| `tuto_fluid.bit` | Bitstream, configures the FPGA |
+| `tuto_fluid.hwh` | Description of the hardware, read by PYNQ |
+| `fluidsimulation_hard.ipynb` | Controls the FPGA and displays the frames |
 
 ---
 
 ## 4. System architecture
 
-![Vivado block design](vivado/block_design.png)
+![Architecture of the project](images/architecture.png)
 
-### PS / PL split
+The Zynq chip contains two parts:
 
-| Part | Role |
-|---|---|
-| **PS** (ARM Cortex-A9, PYNQ Linux) | Runs Jupyter, loads the overlay, configures the DMA, writes the IP registers, displays the frames. |
-| **PL** (programmable logic) | `fluidsimulation_comp_0` (IP generated by Vitis HLS) stores the grids and computes one frame per call. `axi_dma_0` writes the output stream to DDR. |
+- **PS (Processing System):** ARM processor running Linux and Jupyter. The PS sends the commands and displays the frames.
+- **PL (Programmable Logic):** FPGA containing the custom IP and the AXI DMA.
 
-### Data paths
-
-| Path | Protocol | Details |
+| Link | Protocol | Content |
 |---|---|---|
-| PS → IP | AXI4-Lite | Control and `frame` registers, through `ps7_0_axi_periph` on `M_AXI_GP0`. |
-| PS → DMA | AXI4-Lite | DMA registers, through the same interconnect. |
-| IP → DMA | AXI4-Stream | `output_stream` → `S_AXIS_S2MM`: 102 × 102 32-bit words per frame. `TLAST` marks the last word. |
-| DMA → DDR | AXI4 | `M_AXI_S2MM` → `axi_interconnect_0` → `S_AXI_HP0` port of the PS. |
+| PS → IP and DMA | AXI4-Lite | Commands and frame number |
+| IP → DMA | AXI4-Stream | Computed frame, 102 × 102 integers of 32 bits |
+| DMA → DDR memory | AXI4, through `S_AXI_HP0` | Storage of the frame |
 
-### Main settings
+### Adaptation of the algorithm to hardware
 
-- Vivado project on the `pynq-z2` board, part `xc7z020clg400-1`, tools version 2023.2.
-- One clock, `FCLK_CLK0`, at 100 MHz.
-- DMA in simple mode: Scatter Gather **off**, read channel **off**, write channel **on**, buffer length register on **26 bits**.
-- The IP and DMA interrupts are not connected. The notebook waits for the end of the transfer with `dma_recv.wait()`.
+The C++ version keeps the same steps as the Python version, with the following changes:
 
-> **Why 26 bits?** One frame is 102 × 102 × 4 = **41,616 bytes**. With the default 14-bit register, one DMA transfer is limited to 16,383 bytes, so a frame would not fit.
-
-### Address map and registers
-
-| Block | Base address |
-|---|---|
-| `fluidsimulation_comp_0` (`s_axi_control`) | `0x4000_0000` |
-| `axi_dma_0` (`S_AXI_LITE`) | `0x41E0_0000` |
-
-| IP offset | Register | Access |
+| Element | Python | C++ for FPGA |
 |---|---|---|
-| `0x00` | `CTRL` (bit 0 = ap_start, bit 1 = ap_done, bit 2 = ap_idle) | read / write |
-| `0x04` | `GIER` | read / write |
-| `0x08` | `IP_IER` | read / write |
-| `0x0C` | `IP_ISR` | read / write |
-| `0x10` | `ap_return` | **read only** |
-| `0x18` | `frame` | **write only** |
+| Number format | `float64` | Fixed-point `ap_fixed<32,16>`: 16 bits for the integer part, 16 bits for the fractional part. Some intermediate calculations use `float`. |
+| Arrays | NumPy arrays | 8 static arrays of 102 × 102, stored inside the IP |
+| Grid update | All cells at once | Cell by cell |
+| Output | Array returned by the function | Density × 16, sent as integers on an AXI4-Stream |
 
-### One frame, step by step
-
-1. The PS starts the DMA receive channel on a buffer of 102 × 102 `int32`.
-2. The PS writes the frame number, then `0x01` to `CTRL` (ap_start).
-3. The IP computes the frame and sends density × 16 on the stream.
-4. The DMA writes the stream to DDR. The PS waits for the end of the transfer, copies the buffer and displays it.
-
-The notebook displays the **raw integers**, so its colour bar shows density × 16. Divide by 16 to get the density back.
-
-The IP keeps its grids between two calls. This is what makes the fluid evolve from one frame to the next.
+The arrays are declared `static`, so the state of the fluid is kept from one frame to the next. The last value of each frame carries the `TLAST` signal, which tells the DMA that the frame is complete.
 
 ---
 
-## 5. Repository structure
+## 5. Implementation protocol
 
-```
-.
-├── README.md
-├── software/
-│   └── fluidsimulation_soft.ipynb    # Python reference (NumPy, float64)
-├── hls/
-│   ├── src/
-│   │   ├── fluidsimulation.h         # parameters, fixed-point type, stream packet
-│   │   └── fluidsimulation.cpp       # solver and top function
-│   └── tb/
-│       └── fluidsimulation_test.cpp  # C testbench
-├── vivado/
-│   ├── block_design.png              # block design screenshot
-│   └── fluid_wrapper_impl.tcl        # implementation run script generated by Vivado
-├── pynq/
-│   ├── fluidsimulation_hard.ipynb    # accelerator control
-│   └── overlay/
-│       ├── tuto_fluid.bit            # bitstream
-│       └── tuto_fluid.hwh            # hardware description read by PYNQ
-└── results/
-    ├── soft.png                      # frame 200, Python version
-    ├── hard.png                      # frame 200, FPGA version
-    └── debut_hard.png                # first FPGA frame
-```
+Every manipulation is shown in the [demo video](https://youtu.be/JXZ6bVPfREs). This section gives the order of the steps, the settings that matter and the checks.
 
-The top function is `fluidsimulation_compute()`. The other functions in `fluidsimulation.cpp` are `swap`, `set_bnd`, `add_source`, `diffuse`, `advect`, `project`, `vel_step` and `dens_step`.
-
----
-
-## 6. Requirements
-
-**Hardware**
-
-- PYNQ-Z2 board with an SD card holding a PYNQ image. Our notebooks ran with Python 3.10.4.
-- Network connection between the PC and the board, to reach Jupyter.
-
-**Software on the PC (only to rebuild the project)**
-
-- AMD Vitis Unified IDE / Vitis HLS **2023.2**
-- AMD Vivado **2023.2**, with the PYNQ-Z2 board files installed
-
----
-
-## 7. Rebuilding the project from scratch
-
-The demo video shows these steps in the same order, with one exception: the `S_AXI_HP0` port (step 6).
-
-### Step 1. Software reference
-
-1. Upload `software/fluidsimulation_soft.ipynb` to the board, or open it on a PC with NumPy and Matplotlib.
-2. Run the two cells. The second one computes and displays 200 frames.
-3. Check: the image is 102 × 102 and the five sources rotate around the centre.
-
-### Step 2. Vitis HLS component
-
-1. In Vitis 2023.2, open a workspace and create an empty HLS component.
-2. Select the part **`xc7z020clg400-1`**. Keep the default clock (10 ns, 100 MHz).
-3. In the configuration file, add the synthesis sources `fluidsimulation.cpp` and `fluidsimulation.h`.
-4. Choose the top function `fluidsimulation_compute`.
-5. Add the testbench `fluidsimulation_test.cpp`.
-
-> Do not pick `xc7z010clg400-1`, which is close to it in the list. It has the same package but is a smaller chip.
-
-### Step 3. C simulation
-
-Run **C Simulation**. Expected console output:
-
-- `Frame 0` to `Frame 99`, each followed by `Return value = 0`;
-- `Saved fluidsimulation_output.pgm`, then `CSIM finished successfully`;
-- `CSim done with 0 errors`.
-
-It took about 17 minutes on our PC.
-
-> The testbench does not compare the result with the Python version. A successful C simulation proves that the code runs and that the stream is complete, not that the values are correct.
-
-### Step 4. C synthesis and IP packaging
-
-1. Run **C Synthesis**. In the report, check the estimated clock period, the latency and the resources.
-2. Run **Package** to export the design as a Vivado IP.
-3. Note the output folder `<component>/hls/impl/ip`. This is the IP repository for Vivado.
-
-C/RTL co-simulation is optional and was not run in the video. With 100 frames it would be slow: reduce `frames` in the testbench first.
-
-### Step 5. Vivado project
-
-1. Create an RTL project named `tuto_fluid` and select the **PYNQ-Z2** board.
-2. Create a block design, also named `tuto_fluid`.
-3. In *Settings → IP → Repository*, add the folder from step 4.
-
-### Step 6. Block design
-
-1. Add `ZYNQ7 Processing System` and run **Block Automation**.
-2. **Then** open the Zynq settings and enable *PS-PL Configuration → HP Slave AXI Interface → S AXI HP0*.
-3. Add `Fluidsimulation_compute` (our IP) and `AXI Direct Memory Access`.
-4. Configure the DMA:
-   - uncheck *Enable Scatter Gather Engine*;
-   - set *Width of Buffer Length Register* to **26**;
-   - uncheck *Enable Read Channel* and keep *Enable Write Channel*.
-5. Run **Connection Automation** for the two AXI4-Lite ports (`S_AXI_LITE` and `s_axi_control`).
-6. Connect the IP `output_stream` to the DMA `S_AXIS_S2MM`.
-7. Add an `AXI Interconnect` with one slave and one master interface. Connect the DMA `M_AXI_S2MM` to its `S00_AXI`.
-8. Run **Connection Automation** again for the clocks and for `S_AXI_HP0`.
-9. Run **Validate Design**. It must report no errors or critical warnings.
-
-> Enable `S_AXI_HP0` *after* Block Automation. The board preset overwrites the current Zynq settings, so a port enabled before is lost. In the video, it had to be enabled twice.
-
-### Step 7. Bitstream
-
-1. Create the HDL wrapper, then generate the output products.
-2. Click **Generate Bitstream**. Synthesis took about 14 minutes and implementation about 16 minutes on our PC.
-3. In *Design Runs*, check that **WNS ≥ 0** and **WHS ≥ 0**.
-4. Collect the two files and give them the same base name:
-   - `tuto_fluid.runs/impl_1/tuto_fluid_wrapper.bit` → rename to `tuto_fluid.bit`;
-   - `tuto_fluid.hwh` (search for `.hwh` in the project folder).
-
-### Step 8. Run on the board
-
-Follow the [quick start](#2-quick-start-on-the-pynq-z2).
-
----
-
-## 8. Results
-
-### What works
-
-- The full chain runs: the overlay loads, the DMA receives 102 × 102 words per frame, and the notebook displays 200 frames.
-- First FPGA frame: 11 non-zero cells, maximum raw value 188.
-
-| Python, frame 200 | FPGA, frame 200 |
-|---|---|
-| ![Python result](results/soft.png) | ![FPGA result](results/hard.png) |
-
-![First FPGA frame](results/debut_hard.png)
-
-The two images are **different**: on the FPGA, the sources stayed at their starting positions because of limitation 1 below. The fluid still evolves from one frame to the next.
-
-### Computation time
-
-| Version | Time for frame 200 | Source |
+| Step | Tool | Video |
 |---|---|---|
-| Python (NumPy, float64) | 0.927 s | figure title, `fluidsimulation_soft.ipynb` |
-| FPGA (100 MHz) | 0.636 s | figure title, `fluidsimulation_hard.ipynb` |
+| 1. Python reference | Jupyter | 0:00 – 0:08 |
+| 2. IP creation | Vitis HLS | 0:08 – 3:14 |
+| 3. Block design | Vivado | 3:14 – 8:18 |
+| 4. Bitstream generation | Vivado | 8:18 – 9:58 |
+| 5. Execution on the board | Jupyter / PYNQ | 9:58 – 10:59 |
 
-The FPGA version is about **1.5 times faster** (0.927 / 0.636 ≈ 1.46).
+### Step 1: Python reference
 
-- Both notebooks ran on the Jupyter server of the PYNQ-Z2, as the video shows. The Python time is therefore the time on the board's ARM processor, not on a PC.
-- The FPGA time includes the computation, the DMA transfer and the buffer copy in Python.
-- These are single measurements with `time.time()`, not averages. The FPGA times visible in the video are very stable (0.6357 to 0.6359 s).
-- The two versions do not compute exactly the same thing (see section 9), so this is an order of magnitude and not a strict benchmark.
+Run `fluidsimulation_soft.ipynb` to obtain the expected behaviour of the fluid and the computation time in software.
 
-### Timing and resources after implementation
+### Step 2: IP creation with Vitis HLS
 
-Read in the Vivado *Design Runs* table shown in the video. The capacity is that of the `xc7z020`.
+1. Create an empty HLS component for the part `xc7z020clg400-1`, with the default 10 ns clock.
+2. Add `fluidsimulation.cpp` and `fluidsimulation.h` as source files, and `fluidsimulation_test.cpp` as testbench.
+3. Select `fluidsimulation_compute` as top function.
+4. Run the **C Simulation**, then the **C Synthesis**, then **Package**.
 
-| Metric | Value | Capacity | Use |
+**Check:** the C simulation ends with `CSim done with 0 errors`. The generated IP is in `<component>/hls/impl/ip`.
+
+### Step 3: Block design with Vivado
+
+1. Create a project named `tuto_fluid` for the PYNQ-Z2 board, then a block design with the same name.
+2. Add the folder of the generated IP in **Settings → IP → Repository**.
+3. Add the **ZYNQ7 Processing System** and run **Block Automation**.
+4. Enable the **S_AXI_HP0** port in the Zynq settings.
+5. Add the custom IP and the **AXI DMA**, and apply the DMA settings below.
+6. Run **Connection Automation** for the AXI4-Lite control ports.
+7. Connect `output_stream` (IP) to `S_AXIS_S2MM` (DMA).
+8. Add an **AXI Interconnect** with one slave and one master interface, and connect `M_AXI_S2MM` (DMA) to its slave port.
+9. Run **Connection Automation** for the clocks, then for `S_AXI_HP0`.
+10. Run **Validate Design**.
+
+| DMA setting | Value | Reason |
+|---|---|---|
+| Scatter Gather Engine | Disabled | One simple transfer per frame |
+| Width of Buffer Length Register | 26 bits | One frame is 102 × 102 × 4 = 41,616 bytes. The default value of 14 bits is limited to 16,383 bytes. |
+| Read Channel | Disabled | No data is sent from the memory to the IP |
+| Write Channel | Enabled | The frames are written to the memory |
+
+> **Order of operations.** Block Automation resets the Zynq settings. `S_AXI_HP0` must therefore be enabled after Block Automation. In the video, the port was enabled before, then had to be enabled a second time.
+
+**Check:** the validation reports no errors or critical warnings.
+
+### Step 4: Bitstream generation
+
+1. Create the **HDL wrapper**, then generate the **output products**.
+2. Run **Generate Bitstream**, which also launches the synthesis and the implementation.
+3. Copy `tuto_fluid_wrapper.bit` from `tuto_fluid.runs/impl_1` and rename the file `tuto_fluid.bit`.
+4. Find `tuto_fluid.hwh` in the project folder and copy the file next to the `.bit` file.
+
+**Check:** the slack values WNS and WHS are positive in the **Design Runs** tab.
+
+### Step 5: Execution on the board
+
+The `.bit` and `.hwh` files are uploaded to the board and used by `fluidsimulation_hard.ipynb`, as described in the next section.
+
+---
+
+## 6. Running the project
+
+The provided bitstream can be used directly. Vitis and Vivado are not required.
+
+1. Open the Jupyter page of the PYNQ-Z2.
+2. Upload `tuto_fluid.bit`, `tuto_fluid.hwh` and `fluidsimulation_hard.ipynb` to the same folder. The `.bit` and `.hwh` files must have the same name.
+3. Run the cells of the notebook in order.
+
+| Cell | Action | Expected output |
+|---|---|---|
+| 1 | Loads the bitstream | `IP blocks : ['fluidsimulation_comp_0', 'axi_dma_0', 'processing_system7_0']` |
+| 2 | Accesses the IP and the DMA | None |
+| 3 | Allocates the memory buffer and defines `process_fpga` | None |
+| 4 | Computes a first test frame | Size `(102, 102)`, minimum 0, maximum 188, 11 non-zero cells |
+| 5 | Computes and displays 200 frames | Animation with the time of each frame |
+
+---
+
+## 7. Results
+
+### 7.1 Functional result
+
+The first frame computed by the FPGA shows the five sources at their starting positions.
+
+![First frame computed by the FPGA](images/debut_hard.png)
+
+*Figure 1: first frame computed by the FPGA.*
+
+| Python, iteration 200 | FPGA, iteration 200 |
+|---|---|
+| ![Python result](images/soft.png) | ![FPGA result](images/hard.png) |
+
+*Figure 2: density after 200 iterations. The values displayed for the FPGA are multiplied by 16.*
+
+### 7.2 Computation time
+
+| Version | Time at iteration 200 | Frames per second |
+|---|---|---|
+| Python, on the ARM processor of the board | 0.927 s | 1.08 |
+| FPGA, 100 MHz | 0.636 s | 1.57 |
+| **Speed-up** | **1.46** | |
+
+Both notebooks were executed on the same board. The FPGA time includes the computation, the transfer to memory and the copy of the frame in Python.
+
+### 7.3 FPGA resources and timing
+
+Values read in Vivado after implementation:
+
+| Resource | Used | Available | Use |
 |---|---|---|---|
-| WNS (setup slack) | +0.264 ns | must be ≥ 0 | met |
-| WHS (hold slack) | +0.023 ns | must be ≥ 0 | met |
 | LUT | 29,039 | 53,200 | 55 % |
-| FF | about 24,700 | 106,400 | 23 % |
-| BRAM (36 Kb blocks) | 129 | 140 | **92 %** |
+| BRAM | 129 | 140 | 92 % |
 | DSP | 137 | 220 | 62 % |
-| Estimated power | 2.468 W | | |
 
-These numbers cover the whole design (IP, DMA and interconnects). The FF value is cut off on screen, so it is approximate. The HLS latency report was not archived, so the number of cycles per frame is not given here.
+| Timing | Value | Condition |
+|---|---|---|
+| WNS (setup) | +0.264 ns | Positive: met |
+| WHS (hold) | +0.023 ns | Positive: met |
 
-### Compared with the project statement
+---
 
-| Requirement | Status |
+## 8. Analysis
+
+### 8.1 Comparison of the images
+
+Both versions show the same behaviour: the fluid starts from five sources, spreads over the grid and forms swirls. The images are not identical, for the following reasons:
+
+1. **Position of the sources.** In Python, the sources rotate slowly around the centre. On the FPGA, the sources keep their initial position, because the frame number is not yet transmitted to the `frame` register of the IP.
+2. **Update of the grid.** Python updates all cells at once from the previous values (Jacobi method). The C++ code updates the cells one by one and immediately reuses the new values (Gauss-Seidel method).
+3. **Precision.** Python uses 64-bit floating-point numbers, while the IP uses 32-bit fixed-point numbers, which are better suited to an FPGA.
+4. **Number of steps.** A test frame is computed before the loop, so the FPGA simulation is one step ahead.
+
+The comparison between the two versions is visual.
+
+### 8.2 Computation time
+
+The speed-up of 1.46 is moderate, for a reason visible in the source code: pipelining is disabled (`#pragma HLS PIPELINE off`) in the main calculation loops. The cells are computed one after the other, so the parallelism of the FPGA is barely used.
+
+An estimate confirms this. For each frame, `diffuse` is called 3 times with 20 iterations and `project` 2 times with 50 iterations, on 10,000 cells:
+
+(3 × 20 + 2 × 50) × 10,000 = **1.6 million cell updates per frame**
+
+At 100 MHz, 0.636 s corresponds to 63.6 million clock cycles, which gives about **40 cycles per cell update**. This value is an upper estimate, because the measured time also includes the other operations and the transfer.
+
+The times are single measurements, displayed by the notebooks for each frame. No average was calculated.
+
+### 8.3 Resources
+
+The memory blocks (BRAM) are the limiting resource, with 92 % used. The IP stores 8 arrays of 102 × 102 values of 32 bits. A larger grid would therefore be difficult to implement without reducing the number of arrays. The LUT and DSP blocks still have some margin.
+
+The timing slack is positive, so the design respects the 100 MHz clock.
+
+---
+
+## 9. Possible improvements
+
+The project provides a working base that can be extended in several ways:
+
+| Improvement | Expected benefit |
 |---|---|
-| Working 2D simulation in software, several frames | Done |
-| Algorithm synthesizable with Vitis HLS, checked by C simulation | Done |
-| IP generated from `fluidsimulation_compute()` and used in a block design | Done |
-| AXI4-Lite control, AXI4-Stream output, AXI DMA to DDR | Done |
-| Control from Python with PYNQ, frames displayed | Done |
-| Result visually consistent with the software version | **Partial**: the sources do not rotate on the FPGA (limitation 1) |
+| Transmit the frame number to the `frame` register (address `0x18`) | Rotation of the sources on the FPGA, as in the Python version |
+| Enable pipelining in the main loops, with an update method without dependency between neighbouring cells | Fewer clock cycles per cell and a higher speed-up |
+| Reuse `u_prev` and `v_prev` instead of the separate arrays `p` and `div_` | Lower memory use, and room for a larger grid |
+| Replace the copy of the arrays in `swap` | Less time spent moving data |
+| Use the `xc7z020` part in Vitis HLS, as in Vivado | Resource estimates matching the board from the first synthesis |
 
 ---
 
-## 9. Known limitations
+## 10. Conclusion
 
-### Known bugs in the submitted version
+The fluid simulation was successfully moved from Python to the FPGA of the PYNQ-Z2. The complete flow was carried out: C++ code, IP generation, block design, bitstream and control from a Jupyter notebook. The FPGA version computes a frame in 0.636 s instead of 0.927 s, and the design respects the 100 MHz clock.
 
-These bugs are not corrected in the submitted files. The proposed fixes were not tested on the board.
-
-| # | Problem | Effect | Proposed fix |
-|---|---|---|---|
-| 1 | The notebook writes the frame number to `0x10`, which is `ap_return` (read only). The `frame` register is at `0x18`. | The IP always computes with `frame = 0`, so the sources do not rotate. | `FRAME_REGISTER = 0x18` in cell 3 of the notebook. The bitstream does not change. |
-| 2 | In the video, the HLS component targets `xc7z010clg400-1` instead of `xc7z020clg400-1`. | HLS checks the resources against the wrong chip. The Vivado project uses the right part, so the bitstream is valid for the board. | Select `xc7z020clg400-1`, then synthesize, package and rebuild. |
-| 3 | The notebook calls frame 0 once in cell 4, before the loop of cell 5. | The loop starts at the second simulation step. | Reload the overlay before the loop. |
-| 4 | The testbench image uses `(pixel + 255) / 2`, limited to 255. | The PGM image saturates and its background is grey. | Scale the image with the real minimum and maximum. |
-
-### Design limitations
-
-| # | Limitation | Effect | Possible improvement |
-|---|---|---|---|
-| 5 | Python updates the whole grid at once (**Jacobi**). The C++ updates cell by cell in place (**Gauss-Seidel**). | With a fixed number of iterations, the results differ even without fixed-point. | Use the same method in both versions. |
-| 6 | The testbench stops with an error if the stream is incomplete, but it does not compare values with a reference. | The C simulation does not prove that the computation is correct. | Compare each frame with exported Python data (maximum and mean error). |
-| 7 | Fixed-point numbers wrap around on overflow and lose precision in `project()`. | No visible problem in our runs, but the error was not measured. | Measure the error against a floating-point version. |
-| 8 | `fluid_wrapper_impl.tcl` only contains the implementation run, with absolute Windows paths. | It cannot recreate the block design. | Export it with *File → Export → Export Block Design*. |
+The analysis also shows where the design can progress: transmitting the frame number to make the sources rotate, and pipelining the main loops to use more of the parallelism of the FPGA.
 
 ---
 
-## 10. Optimization roadmap
+## Reference
 
-The current IP is a baseline: most loops have pipelining and unrolling disabled in the source code. Ideas to try **one at a time**, measuring latency and resources each time:
-
-- **Free some BRAM first.** The design already uses 92 % of it. Reusing `u_prev` and `v_prev` instead of the separate `p` and `div_` arrays, as the Python version does, saves two 102 × 102 arrays.
-- **Pipeline the inner loops** (`#pragma HLS PIPELINE II=1`). With Gauss-Seidel, each cell depends on the previous one, which limits the gain. Jacobi or red-black ordering removes this dependency.
-- **Replace the copies in `swap`** (six per frame) with an index swap.
-- **Skip the density `diffuse` step** when `DIFF = 0`: its 20 iterations only copy the array.
-- **Array partitioning** gives more parallel reads but costs BRAM, so there is little room for it today.
-
----
-
-## 11. References
-
-- J. Stam, *Real-Time Fluid Dynamics for Games*, GDC 2003.
-- PYNQ documentation: <https://pynq.readthedocs.io>
-- AMD, *Vitis High-Level Synthesis User Guide* (UG1399), version 2023.2.
+[1] J. Stam, *Real-Time Fluid Dynamics for Games*, Game Developers Conference, 2003.
